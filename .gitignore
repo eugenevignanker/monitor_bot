@@ -1,0 +1,24 @@
+# Rust build output
+/target/
+
+# Cargo lockfile (keep for binaries, ignore for libraries)
+# This project is both a lib + CLI app, so we keep Cargo.lock tracked.
+# Uncomment next line if you decide to ignore it.
+# /Cargo.lock
+
+# Local Matrix state/crypto store
+/matrix_store/
+
+# Environment and local secrets
+.env
+.env.*
+
+# IDE/editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
