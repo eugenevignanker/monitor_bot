@@ -12,10 +12,6 @@ program = "/usr/bin/my-service"
 args = ["--flag", "value"]
 # working_dir = "/opt/my-service"
 
-# Additional environment variables for the child process
-[monitor.env]
-RUST_LOG = "info"
-
 # Files to include in !logs and crash reports
 extra_logs = ["/var/log/syslog", "./logs/app.log"]
 
@@ -30,3 +26,7 @@ command_prefix = "!"
 
 # Optional allowlist for command senders
 # allowed_senders = ["@eugene:example.com"]
+
+# Additional environment variables for the child process
+[monitor.env]
+RUST_LOG = "info"
