@@ -1,0 +1,32 @@
+[matrix]
+homeserver_url = "https://matrix.example.com"
+user_id = "@monitor_bot:example.com"
+device_id = "MONITORBOT01"
+access_token = "mpt_your_personal_access_token"
+room_id = "!yourRoomId:example.com"
+store_path = "./matrix_store"
+# store_passphrase = "optional-store-passphrase"
+
+[monitor]
+program = "/usr/bin/my-service"
+args = ["--flag", "value"]
+# working_dir = "/opt/my-service"
+
+# Additional environment variables for the child process
+[monitor.env]
+RUST_LOG = "info"
+
+# Files to include in !logs and crash reports
+extra_logs = ["/var/log/syslog", "./logs/app.log"]
+
+# Number of tail lines for stdout/stderr and each extra log
+tail_lines = 10
+
+# Delay before automatic restart after crash
+restart_delay_secs = 2
+
+# Matrix commands prefix
+command_prefix = "!"
+
+# Optional allowlist for command senders
+# allowed_senders = ["@eugene:example.com"]
