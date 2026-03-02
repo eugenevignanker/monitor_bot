@@ -1,13 +1,21 @@
-use std::path::PathBuf;
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, Result, anyhow};
+use futures_util::StreamExt;
 use matrix_sdk::{
     Client, Room, SessionMeta, SessionTokens,
     authentication::matrix::MatrixSession,
     config::SyncSettings,
-    encryption::LocalTrust,
+    encryption::{LocalTrust, verification::SasVerification},
     ruma::{
         OwnedDeviceId, OwnedRoomId, OwnedUserId,
+        events::key::verification::{
+            request::ToDeviceKeyVerificationRequestEvent, start::ToDeviceKeyVerificationStartEvent,
+        },
         events::room::member::{MembershipState, StrippedRoomMemberEvent},
         events::room::message::{
             MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
@@ -30,6 +38,71 @@ pub struct MatrixBot {
 }
 
 impl MatrixBot {
+    fn spawn_sas_auto_confirm(
+        client: Client,
+        sas: SasVerification,
+        flow_id: String,
+        active_sas_flows: Arc<Mutex<HashSet<String>>>,
+    ) {
+        tokio::spawn(async move {
+            if !sas.we_started() {
+                if let Err(err) = sas.accept().await {
+                    eprintln!("failed to accept SAS verification {flow_id}: {err}");
+                    if let Ok(mut flows) = active_sas_flows.lock() {
+                        flows.remove(&flow_id);
+                    }
+                    return;
+                }
+            }
+
+            let mut changes = sas.changes();
+            let mut confirmed = false;
+
+            while let Some(state) = changes.next().await {
+                match state {
+                    matrix_sdk::encryption::verification::SasState::KeysExchanged {
+                        decimals,
+                        ..
+                    } => {
+                        if confirmed {
+                            continue;
+                        }
+
+                        println!(
+                            "verification {flow_id}: SAS decimals are {:?} (auto-confirming)",
+                            decimals
+                        );
+
+                        if let Err(err) = sas.confirm().await {
+                            eprintln!("failed to confirm SAS verification {flow_id}: {err}");
+                            break;
+                        }
+
+                        confirmed = true;
+                    }
+                    matrix_sdk::encryption::verification::SasState::Done { .. } => {
+                        println!("verification {flow_id}: completed");
+                        break;
+                    }
+                    matrix_sdk::encryption::verification::SasState::Cancelled(cancel_info) => {
+                        eprintln!(
+                            "verification {flow_id}: cancelled: {}",
+                            cancel_info.reason()
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Ok(mut flows) = active_sas_flows.lock() {
+                flows.remove(&flow_id);
+            }
+
+            drop(client);
+        });
+    }
+
     pub async fn login_with_access_token(cfg: &BotConfig) -> Result<Self> {
         let client_builder = Client::builder().homeserver_url(cfg.homeserver_url.clone());
         let client_builder =
@@ -92,6 +165,109 @@ impl MatrixBot {
     }
 
     pub async fn run_sync_loop(&self) -> Result<()> {
+        let active_sas_flows: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+        self.client.add_event_handler({
+            let active_sas_flows = active_sas_flows.clone();
+            move |event: ToDeviceKeyVerificationRequestEvent, client: Client| {
+                let active_sas_flows = active_sas_flows.clone();
+                async move {
+                    let flow_id = event.content.transaction_id.to_string();
+                    let sender = event.sender;
+
+                    if let Ok(mut flows) = active_sas_flows.lock() {
+                        if !flows.insert(flow_id.clone()) {
+                            return;
+                        }
+                    }
+
+                    let maybe_request = client
+                        .encryption()
+                        .get_verification_request(&sender, &flow_id)
+                        .await;
+                    let Some(request) = maybe_request else {
+                        eprintln!(
+                            "verification {flow_id}: request object not found for sender {sender}"
+                        );
+                        if let Ok(mut flows) = active_sas_flows.lock() {
+                            flows.remove(&flow_id);
+                        }
+                        return;
+                    };
+
+                    if let Err(err) = request.accept().await {
+                        eprintln!("verification {flow_id}: failed to accept request: {err}");
+                        if let Ok(mut flows) = active_sas_flows.lock() {
+                            flows.remove(&flow_id);
+                        }
+                        return;
+                    }
+
+                    match request.start_sas().await {
+                        Ok(Some(sas)) => MatrixBot::spawn_sas_auto_confirm(
+                            client.clone(),
+                            sas,
+                            flow_id,
+                            active_sas_flows.clone(),
+                        ),
+                        Ok(None) => {
+                            if let Ok(mut flows) = active_sas_flows.lock() {
+                                flows.remove(&flow_id);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("verification {flow_id}: failed to start SAS: {err}");
+                            if let Ok(mut flows) = active_sas_flows.lock() {
+                                flows.remove(&flow_id);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        self.client.add_event_handler(
+            {
+                let active_sas_flows = active_sas_flows.clone();
+                move |event: ToDeviceKeyVerificationStartEvent, client: Client| {
+                    let active_sas_flows = active_sas_flows.clone();
+                    async move {
+                        let flow_id = event.content.transaction_id.to_string();
+                        let sender = event.sender;
+
+                        if let Ok(mut flows) = active_sas_flows.lock() {
+                            if !flows.insert(flow_id.clone()) {
+                                return;
+                            }
+                        }
+
+                        let maybe_sas = client
+                            .encryption()
+                            .get_verification(&sender, &flow_id)
+                            .await
+                            .and_then(|verification| verification.sas());
+
+                        match maybe_sas {
+                            Some(sas) => MatrixBot::spawn_sas_auto_confirm(
+                                client.clone(),
+                                sas,
+                                flow_id,
+                                active_sas_flows.clone(),
+                            ),
+                            None => {
+                                eprintln!(
+                                    "verification {flow_id}: received start event but SAS object not found"
+                                );
+                                if let Ok(mut flows) = active_sas_flows.lock() {
+                                    flows.remove(&flow_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+
         let own_user_id = self.client.user_id().map(|id| id.to_owned());
         self.client
             .add_event_handler(move |event: StrippedRoomMemberEvent, room: Room| {
@@ -110,7 +286,9 @@ impl MatrixBot {
 
                     match room.join().await {
                         Ok(()) => println!("joined invited room {}", room.room_id()),
-                        Err(err) => eprintln!("failed to join invited room {}: {err}", room.room_id()),
+                        Err(err) => {
+                            eprintln!("failed to join invited room {}: {err}", room.room_id())
+                        }
                     }
                 }
             });

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
@@ -88,6 +89,11 @@ async fn main() -> Result<()> {
             println!("verified {count} devices for {user_to_verify}");
         }
     }
+
+    // Give matrix-sdk/background sqlite tasks time to finish so runtime shutdown
+    // doesn't cancel blocking pool work and emit a panic on exit.
+    drop(bot);
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     Ok(())
 }

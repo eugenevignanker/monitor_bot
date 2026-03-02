@@ -2048,6 +2048,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "futures-util",
  "matrix-sdk",
  "serde",
  "serde_json",
