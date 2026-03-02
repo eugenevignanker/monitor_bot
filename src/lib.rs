@@ -103,6 +103,59 @@ impl MatrixBot {
         });
     }
 
+    async fn handle_verification_request_flow(
+        client: Client,
+        sender: OwnedUserId,
+        flow_id: String,
+        active_sas_flows: Arc<Mutex<HashSet<String>>>,
+    ) {
+        if let Ok(mut flows) = active_sas_flows.lock() {
+            if !flows.insert(flow_id.clone()) {
+                return;
+            }
+        }
+
+        let maybe_request = client
+            .encryption()
+            .get_verification_request(&sender, &flow_id)
+            .await;
+        let Some(request) = maybe_request else {
+            eprintln!("verification {flow_id}: request object not found for sender {sender}");
+            if let Ok(mut flows) = active_sas_flows.lock() {
+                flows.remove(&flow_id);
+            }
+            return;
+        };
+
+        if let Err(err) = request.accept().await {
+            eprintln!("verification {flow_id}: failed to accept request: {err}");
+            if let Ok(mut flows) = active_sas_flows.lock() {
+                flows.remove(&flow_id);
+            }
+            return;
+        }
+
+        match request.start_sas().await {
+            Ok(Some(sas)) => MatrixBot::spawn_sas_auto_confirm(
+                client.clone(),
+                sas,
+                flow_id,
+                active_sas_flows.clone(),
+            ),
+            Ok(None) => {
+                if let Ok(mut flows) = active_sas_flows.lock() {
+                    flows.remove(&flow_id);
+                }
+            }
+            Err(err) => {
+                eprintln!("verification {flow_id}: failed to start SAS: {err}");
+                if let Ok(mut flows) = active_sas_flows.lock() {
+                    flows.remove(&flow_id);
+                }
+            }
+        }
+    }
+
     pub async fn login_with_access_token(cfg: &BotConfig) -> Result<Self> {
         let client_builder = Client::builder().homeserver_url(cfg.homeserver_url.clone());
         let client_builder =
@@ -174,54 +227,13 @@ impl MatrixBot {
                 async move {
                     let flow_id = event.content.transaction_id.to_string();
                     let sender = event.sender;
-
-                    if let Ok(mut flows) = active_sas_flows.lock() {
-                        if !flows.insert(flow_id.clone()) {
-                            return;
-                        }
-                    }
-
-                    let maybe_request = client
-                        .encryption()
-                        .get_verification_request(&sender, &flow_id)
-                        .await;
-                    let Some(request) = maybe_request else {
-                        eprintln!(
-                            "verification {flow_id}: request object not found for sender {sender}"
-                        );
-                        if let Ok(mut flows) = active_sas_flows.lock() {
-                            flows.remove(&flow_id);
-                        }
-                        return;
-                    };
-
-                    if let Err(err) = request.accept().await {
-                        eprintln!("verification {flow_id}: failed to accept request: {err}");
-                        if let Ok(mut flows) = active_sas_flows.lock() {
-                            flows.remove(&flow_id);
-                        }
-                        return;
-                    }
-
-                    match request.start_sas().await {
-                        Ok(Some(sas)) => MatrixBot::spawn_sas_auto_confirm(
-                            client.clone(),
-                            sas,
-                            flow_id,
-                            active_sas_flows.clone(),
-                        ),
-                        Ok(None) => {
-                            if let Ok(mut flows) = active_sas_flows.lock() {
-                                flows.remove(&flow_id);
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!("verification {flow_id}: failed to start SAS: {err}");
-                            if let Ok(mut flows) = active_sas_flows.lock() {
-                                flows.remove(&flow_id);
-                            }
-                        }
-                    }
+                    MatrixBot::handle_verification_request_flow(
+                        client,
+                        sender,
+                        flow_id,
+                        active_sas_flows,
+                    )
+                    .await;
                 }
             }
         });
@@ -293,14 +305,30 @@ impl MatrixBot {
                 }
             });
 
-        self.client.add_event_handler(
-            |event: OriginalSyncRoomMessageEvent, room: Room| async move {
-                let room_id = room.room_id();
-                if let MessageType::Text(text) = &event.content.msgtype {
-                    println!("[{room_id}] {}: {}", event.sender, text.body);
+        self.client.add_event_handler({
+            let active_sas_flows = active_sas_flows.clone();
+            move |event: OriginalSyncRoomMessageEvent, room: Room, client: Client| {
+                let active_sas_flows = active_sas_flows.clone();
+                async move {
+                    if let MessageType::VerificationRequest(_) = &event.content.msgtype {
+                        // In-room verification uses the request event_id as flow_id.
+                        MatrixBot::handle_verification_request_flow(
+                            client,
+                            event.sender.clone(),
+                            event.event_id.to_string(),
+                            active_sas_flows,
+                        )
+                        .await;
+                        return;
+                    }
+
+                    let room_id = room.room_id();
+                    if let MessageType::Text(text) = &event.content.msgtype {
+                        println!("[{room_id}] {}: {}", event.sender, text.body);
+                    }
                 }
-            },
-        );
+            }
+        });
 
         self.client
             .sync(SyncSettings::default())

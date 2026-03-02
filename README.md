@@ -120,3 +120,4 @@ Core methods:
 
 - For encrypted rooms, trust decisions affect whether messages can be considered verified.
 - `verify-sessions` in this tool sets local trust; full cross-signing UX can be added later.
+
